@@ -1,3 +1,3 @@
-I am learning about architecture and memory via programming in C (C23).
+I am learning about hardware architecture and computer memory through C (23) programming.
 
-Current focus is malloc.
+My current focus is malloc.
