@@ -1,0 +1,224 @@
+# =========================================================================================================================================
+# Step 4: DHCP Pools (User/Guest VLANs) + Basic L3 ACLs (Guest Isolation & HR Server Protection)
+#   - DHCP Server : dnsmasq on l3-core-s1 (VLANs 50, 60) and l3-core-s2 (VLANs 40, 80, 90)
+#   - Clients     : udhcpc pulls IPv4 + default gateway (Opt 3) on boot; RESOLV_CONF="no" prevents BusyBox
+#                   "Resource busy" mv errors on Docker's bind-mounted /etc/resolv.conf
+#   - Bridge Fix  : sh -c single-$ loops on floor1-s1..floor4-s1 (fixes eth$$i); floor2-s1 capped at eth1..7
+#   - ACL Policy 1: l3-core-s2 drops Guest VLAN 90 (192.168.90.0/24) -> all internal networks (192.168.0.0/16, 10.0.0.0/8)
+#   - ACL Policy 2: sf-fw allows ONLY HR (80) & IT (60, 61) -> hr-srv (75); drops all other VLANs to 192.168.75.0/24
+#
+# DHCP Pool Design:
+# VLAN                    | Gateway / DHCP Server      | DHCP Pool Range  | Reserved Static    | Lease | DNS (Opt 6)  | Rationale
+# ------------------------|----------------------------|------------------|--------------------|-------|--------------|-------------------------------------------------------
+# 40 (pc40-1-1..4)        | 192.168.40.1 (l3-core-s2)  | .51-.250 (200)   | .1-.50, .251-.254  | 12h   | 192.168.61.2 | .1-.50 reserved for static gear; 12h = full workday
+# 50 (pc50-3-1..4, lap)   | 192.168.50.1 (l3-core-s1)  | .51-.250 (200)   | .1-.50, .251-.254  | 12h   | 192.168.61.2 | Corporate pool standard for Floor 3
+# 60 (pc60-2-1..2, lap)   | 192.168.60.1 (l3-core-s1)  | .51-.250 (200)   | .1-.50, .251-.254  | 12h   | 192.168.61.2 | Corporate pool standard for Floor 2 (IT/Admin)
+# 80 (laptop-80-*)        | 192.168.80.1 (l3-core-s2)  | .51-.250 (200)   | .1-.50, .251-.254  | 12h   | 192.168.61.2 | Corporate pool standard for Floor 4 (HR/DeptHeads)
+# 90 (laptop90-1-1, *-2..4)| 192.168.90.1 (l3-core-s2) | .21-.250 (230)   | .1-.20, .251-.254  | 2h    | 1.1.1.1      | Bigger pool + 2h lease for churn; public DNS only
+# 61, 75-78 (Servers)     | l3-core-s1 / s-farm-r1     | None             | Entire /24 static  | —     | —            | Servers remain 100% static (no DHCP)
+# =========================================================================================================================================
+name: sme-network
+
+topology:
+  groups:
+    hq-edge:     { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    hq-core:     { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    hq-access:   { kind: linux, image: alpine:latest }
+    sf-security: { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    sf-edge:     { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    sf-access:   { kind: linux, image: alpine:latest }
+    servers:     { kind: linux, image: alpine:latest }
+    clients:     { kind: linux, image: alpine:latest }
+
+  nodes:
+    # --- HQ Edge & Firewall (OSPF Area 0 + Server Farm ACLs on sf-fw) ---
+    hq-edge-r1:
+      group: hq-edge
+      exec:
+        - sh -c 'ip addr add 10.0.0.10/30 dev eth1; ip addr add 10.0.0.18/30 dev eth2; ip addr add 10.0.0.25/30 dev eth3; ip addr add 10.0.0.29/30 dev eth4'
+        - sleep 3
+        - vtysh -c "conf t" -c "interface eth1" -c "ip ospf network point-to-point" -c "interface eth2" -c "ip ospf network point-to-point" -c "interface eth3" -c "ip ospf network point-to-point" -c "interface eth4" -c "ip ospf network point-to-point" -c "router ospf" -c "ospf router-id 10.255.0.3" -c "network 10.0.0.0/24 area 0"
+
+    hq-edge-r2:
+      group: hq-edge
+      exec:
+        - sh -c 'ip addr add 10.0.0.14/30 dev eth1; ip addr add 10.0.0.22/30 dev eth2; ip addr add 10.0.0.26/30 dev eth3; ip addr add 10.0.0.33/30 dev eth4'
+        - sleep 3
+        - vtysh -c "conf t" -c "interface eth1" -c "ip ospf network point-to-point" -c "interface eth2" -c "ip ospf network point-to-point" -c "interface eth3" -c "ip ospf network point-to-point" -c "interface eth4" -c "ip ospf network point-to-point" -c "router ospf" -c "ospf router-id 10.255.0.4" -c "network 10.0.0.0/24 area 0"
+
+    sf-fw:
+      group: sf-security
+      exec:
+        - sh -c 'ip addr add 10.0.0.30/30 dev eth1; ip addr add 10.0.0.34/30 dev eth2; ip addr add 10.0.0.37/30 dev eth3'
+        - sh -c 'ip route replace default via 172.20.20.1 dev eth0 && apk add --no-cache iptables && ip route del default via 172.20.20.1 dev eth0'
+        - sh -c 'iptables -A FORWARD -s 192.168.90.0/24 -d 192.168.0.0/16 -j DROP; iptables -A FORWARD -s 192.168.80.0/24 -d 192.168.75.0/24 -j ACCEPT; iptables -A FORWARD -s 192.168.60.0/24 -d 192.168.75.0/24 -j ACCEPT; iptables -A FORWARD -s 192.168.61.0/24 -d 192.168.75.0/24 -j ACCEPT; iptables -A FORWARD -d 192.168.75.0/24 -j DROP'
+        - sleep 2
+        - vtysh -c "conf t" -c "interface eth1" -c "ip ospf network point-to-point" -c "interface eth2" -c "ip ospf network point-to-point" -c "interface eth3" -c "ip ospf network point-to-point" -c "router ospf" -c "ospf router-id 10.255.0.5" -c "network 10.0.0.0/24 area 0"
+
+    # --- HQ Core (OSPF + Passive VLAN Gateways + DHCP Pools + Guest ACL on l3-core-s2) ---
+    l3-core-s1:
+      group: hq-core
+      exec:
+        - sh -c 'ip addr add 10.0.0.1/30 dev eth1; ip addr add 10.0.0.5/30 dev eth2; ip addr add 10.0.0.9/30 dev eth3; ip addr add 10.0.0.13/30 dev eth4'
+        - sh -c 'ip link add link eth5 name eth5.60 type vlan id 60 && ip link set eth5.60 up && ip addr add 192.168.60.1/24 dev eth5.60'
+        - sh -c 'ip link add link eth5 name eth5.61 type vlan id 61 && ip link set eth5.61 up && ip addr add 192.168.61.1/24 dev eth5.61'
+        - sh -c 'ip link add link eth6 name eth6.50 type vlan id 50 && ip link set eth6.50 up && ip addr add 192.168.50.1/24 dev eth6.50'
+        - sh -c 'ip route replace default via 172.20.20.1 dev eth0 && apk add --no-cache dnsmasq && ip route del default via 172.20.20.1 dev eth0'
+        - dnsmasq --user=root --port=0 --bind-interfaces --except-interface=lo --dhcp-leasefile=/tmp/dnsmasq.leases --interface=eth6.50 --dhcp-range=set:v50,192.168.50.51,192.168.50.250,255.255.255.0,12h --dhcp-option=tag:v50,3,192.168.50.1 --dhcp-option=tag:v50,6,192.168.61.2 --interface=eth5.60 --dhcp-range=set:v60,192.168.60.51,192.168.60.250,255.255.255.0,12h --dhcp-option=tag:v60,3,192.168.60.1 --dhcp-option=tag:v60,6,192.168.61.2
+        - sleep 2
+        - vtysh -c "conf t" -c "interface eth1" -c "ip ospf network point-to-point" -c "interface eth2" -c "ip ospf network point-to-point" -c "interface eth3" -c "ip ospf network point-to-point" -c "interface eth4" -c "ip ospf network point-to-point" -c "interface eth5.60" -c "ip ospf passive" -c "interface eth5.61" -c "ip ospf passive" -c "interface eth6.50" -c "ip ospf passive" -c "router ospf" -c "ospf router-id 10.255.0.1" -c "network 10.0.0.0/24 area 0" -c "network 192.168.0.0/16 area 0"
+
+    l3-core-s2:
+      group: hq-core
+      exec:
+        - sh -c 'ip addr add 10.0.0.2/30 dev eth1; ip addr add 10.0.0.6/30 dev eth2; ip addr add 10.0.0.17/30 dev eth3; ip addr add 10.0.0.21/30 dev eth4'
+        - sh -c 'ip link add link eth5 name eth5.40 type vlan id 40 && ip link set eth5.40 up && ip addr add 192.168.40.1/24 dev eth5.40'
+        - sh -c 'ip link add link eth5 name eth5.90 type vlan id 90 && ip link set eth5.90 up && ip addr add 192.168.90.1/24 dev eth5.90'
+        - sh -c 'ip link add link eth6 name eth6.80 type vlan id 80 && ip link set eth6.80 up && ip addr add 192.168.80.1/24 dev eth6.80'
+        - sh -c 'ip route replace default via 172.20.20.1 dev eth0 && apk add --no-cache dnsmasq iptables && ip route del default via 172.20.20.1 dev eth0'
+        - dnsmasq --user=root --port=0 --bind-interfaces --except-interface=lo --dhcp-leasefile=/tmp/dnsmasq.leases --interface=eth5.40 --dhcp-range=set:v40,192.168.40.51,192.168.40.250,255.255.255.0,12h --dhcp-option=tag:v40,3,192.168.40.1 --dhcp-option=tag:v40,6,192.168.61.2 --interface=eth6.80 --dhcp-range=set:v80,192.168.80.51,192.168.80.250,255.255.255.0,12h --dhcp-option=tag:v80,3,192.168.80.1 --dhcp-option=tag:v80,6,192.168.61.2 --interface=eth5.90 --dhcp-range=set:v90,192.168.90.21,192.168.90.250,255.255.255.0,2h --dhcp-option=tag:v90,3,192.168.90.1 --dhcp-option=tag:v90,6,1.1.1.1
+        - sh -c 'iptables -A FORWARD -s 192.168.90.0/24 -d 192.168.0.0/16 -j DROP; iptables -A FORWARD -s 192.168.90.0/24 -d 10.0.0.0/8 -j DROP'
+        - sleep 2
+        - vtysh -c "conf t" -c "interface eth1" -c "ip ospf network point-to-point" -c "interface eth2" -c "ip ospf network point-to-point" -c "interface eth3" -c "ip ospf network point-to-point" -c "interface eth4" -c "ip ospf network point-to-point" -c "interface eth5.40" -c "ip ospf passive" -c "interface eth5.90" -c "ip ospf passive" -c "interface eth6.80" -c "ip ospf passive" -c "router ospf" -c "ospf router-id 10.255.0.2" -c "network 10.0.0.0/24 area 0" -c "network 192.168.0.0/16 area 0"
+
+    # --- Server Farm RoaS (OSPF + Static Server VLAN Gateways) ---
+    s-farm-r1:
+      group: sf-edge
+      exec:
+        - ip addr add 10.0.0.38/30 dev eth1
+        - sh -c 'for v in 75 76 77 78; do ip link add link eth2 name eth2.$v type vlan id $v && ip link set eth2.$v up && ip addr add 192.168.$v.1/24 dev eth2.$v; done'
+        - sleep 3
+        - vtysh -c "conf t" -c "interface eth1" -c "ip ospf network point-to-point" -c "interface eth2.75" -c "ip ospf passive" -c "interface eth2.76" -c "ip ospf passive" -c "interface eth2.77" -c "ip ospf passive" -c "interface eth2.78" -c "ip ospf passive" -c "router ospf" -c "ospf router-id 10.255.0.6" -c "network 10.0.0.0/24 area 0" -c "network 192.168.0.0/16 area 0"
+
+    # --- L2 Access Switches (VLAN-Aware Linux Bridges) ---
+    floor1-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6 7 8 9; do ip link set eth$i master br0; done; bridge vlan add vid 40 dev eth1; bridge vlan add vid 90 dev eth1; for p in 2 3 4 5; do bridge vlan add vid 40 dev eth$p pvid untagged; done; for p in 6 7 8 9; do bridge vlan add vid 90 dev eth$p pvid untagged; done'
+
+    floor2-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6 7; do ip link set eth$i master br0; done; bridge vlan add vid 60 dev eth1; bridge vlan add vid 61 dev eth1; for p in 2 3 4 5; do bridge vlan add vid 60 dev eth$p pvid untagged; done; bridge vlan add vid 61 dev eth6 pvid untagged; bridge vlan add vid 61 dev eth7 pvid untagged'
+
+    floor3-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6 7; do ip link set eth$i master br0; done; bridge vlan add vid 50 dev eth1; for p in 2 3 4 5 6 7; do bridge vlan add vid 50 dev eth$p pvid untagged; done'
+
+    floor4-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6; do ip link set eth$i master br0; done; bridge vlan add vid 80 dev eth1; for p in 2 3 4 5 6; do bridge vlan add vid 80 dev eth$p pvid untagged; done'
+
+    s-farm-s1:
+      group: sf-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3; do ip link set eth$i master br0; done; for v in 75 76 77 78; do bridge vlan add vid $v dev eth1; done; for v in 75 76 77; do bridge vlan add vid $v dev eth2; done; bridge vlan add vid 78 dev eth3'
+
+    s-farm-s2:
+      group: sf-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4; do ip link set eth$i master br0; done; for v in 75 76 77; do bridge vlan add vid $v dev eth1; done; bridge vlan add vid 75 dev eth2 pvid untagged; bridge vlan add vid 76 dev eth3 pvid untagged; bridge vlan add vid 77 dev eth4 pvid untagged'
+
+    s-farm-s3:
+      group: sf-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3; do ip link set eth$i master br0; done; bridge vlan add vid 78 dev eth1; bridge vlan add vid 78 dev eth2 pvid untagged; bridge vlan add vid 78 dev eth3 pvid untagged'
+
+    # --- Static Servers (HQ IT + Server Farm) ---
+    dns-srv:  { group: servers, exec: [ip addr add 192.168.61.2/24 dev eth1, ip route replace default via 192.168.61.1] }
+    data-srv: { group: servers, exec: [ip addr add 192.168.61.3/24 dev eth1, ip route replace default via 192.168.61.1] }
+    hr-srv:   { group: servers, exec: [ip addr add 192.168.75.2/24 dev eth1, ip route replace default via 192.168.75.1] }
+    fin-srv:  { group: servers, exec: [ip addr add 192.168.76.2/24 dev eth1, ip route replace default via 192.168.76.1] }
+    acc-srv:  { group: servers, exec: [ip addr add 192.168.77.2/24 dev eth1, ip route replace default via 192.168.77.1] }
+    eng-srv1: { group: servers, exec: [ip addr add 192.168.78.2/24 dev eth1, ip route replace default via 192.168.78.1] }
+    eng-srv2: { group: servers, exec: [ip addr add 192.168.78.3/24 dev eth1, ip route replace default via 192.168.78.1] }
+
+    # --- DHCP Clients (Pull IP & Gateway Automatically via udhcpc) ---
+    pc40-1-1:
+      group: clients
+      exec: &dhcp_client
+        - sh -c 'ip route del default dev eth0 || true'
+        - sh -c 'mkdir -p /etc/udhcpc && echo "RESOLV_CONF=\"no\"" > /etc/udhcpc/udhcpc.conf'
+        - sleep 15
+        - udhcpc -i eth1 -n -q -t 20 -T 2
+    pc40-1-2:            { group: clients, exec: *dhcp_client }
+    pc40-1-3:            { group: clients, exec: *dhcp_client }
+    pc40-1-4:            { group: clients, exec: *dhcp_client }
+    laptop90-1-1:        { group: clients, exec: *dhcp_client }
+    laptop-90-1-2:       { group: clients, exec: *dhcp_client }
+    laptop-90-1-3:       { group: clients, exec: *dhcp_client }
+    laptop-90-1-4:       { group: clients, exec: *dhcp_client }
+    pc50-3-1:            { group: clients, exec: *dhcp_client }
+    pc50-3-2:            { group: clients, exec: *dhcp_client }
+    pc50-3-3:            { group: clients, exec: *dhcp_client }
+    pc50-3-4:            { group: clients, exec: *dhcp_client }
+    laptop50-3-1:        { group: clients, exec: *dhcp_client }
+    laptop50-3-2:        { group: clients, exec: *dhcp_client }
+    pc60-2-1:            { group: clients, exec: *dhcp_client }
+    pc60-2-2:            { group: clients, exec: *dhcp_client }
+    laptop60-2-1:        { group: clients, exec: *dhcp_client }
+    laptop60-2-2:        { group: clients, exec: *dhcp_client }
+    laptop-80-hr:        { group: clients, exec: *dhcp_client }
+    laptop-80-it:        { group: clients, exec: *dhcp_client }
+    laptop-80-logistics: { group: clients, exec: *dhcp_client }
+    laptop-80-fico:      { group: clients, exec: *dhcp_client }
+    laptop-80-eng:       { group: clients, exec: *dhcp_client }
+
+  links:
+    - endpoints: ["l3-core-s1:eth1", "l3-core-s2:eth1"]
+    - endpoints: ["l3-core-s1:eth2", "l3-core-s2:eth2"]
+    - endpoints: ["l3-core-s1:eth3", "hq-edge-r1:eth1"]
+    - endpoints: ["l3-core-s1:eth4", "hq-edge-r2:eth1"]
+    - endpoints: ["l3-core-s2:eth3", "hq-edge-r1:eth2"]
+    - endpoints: ["l3-core-s2:eth4", "hq-edge-r2:eth2"]
+    - endpoints: ["hq-edge-r1:eth3", "hq-edge-r2:eth3"]
+    - endpoints: ["hq-edge-r1:eth4", "sf-fw:eth1"]
+    - endpoints: ["hq-edge-r2:eth4", "sf-fw:eth2"]
+    - endpoints: ["sf-fw:eth3", "s-farm-r1:eth1"]
+    - endpoints: ["s-farm-r1:eth2", "s-farm-s1:eth1"]
+    - endpoints: ["s-farm-s1:eth2", "s-farm-s2:eth1"]
+    - endpoints: ["s-farm-s1:eth3", "s-farm-s3:eth1"]
+    - endpoints: ["s-farm-s2:eth2", "hr-srv:eth1"]
+    - endpoints: ["s-farm-s2:eth3", "fin-srv:eth1"]
+    - endpoints: ["s-farm-s2:eth4", "acc-srv:eth1"]
+    - endpoints: ["s-farm-s3:eth2", "eng-srv1:eth1"]
+    - endpoints: ["s-farm-s3:eth3", "eng-srv2:eth1"]
+    - endpoints: ["l3-core-s2:eth5", "floor1-s1:eth1"]
+    - endpoints: ["l3-core-s1:eth5", "floor2-s1:eth1"]
+    - endpoints: ["l3-core-s1:eth6", "floor3-s1:eth1"]
+    - endpoints: ["l3-core-s2:eth6", "floor4-s1:eth1"]
+    - endpoints: ["floor1-s1:eth2", "pc40-1-1:eth1"]
+    - endpoints: ["floor1-s1:eth3", "pc40-1-2:eth1"]
+    - endpoints: ["floor1-s1:eth4", "pc40-1-3:eth1"]
+    - endpoints: ["floor1-s1:eth5", "pc40-1-4:eth1"]
+    - endpoints: ["floor1-s1:eth6", "laptop90-1-1:eth1"]
+    - endpoints: ["floor1-s1:eth7", "laptop-90-1-2:eth1"]
+    - endpoints: ["floor1-s1:eth8", "laptop-90-1-3:eth1"]
+    - endpoints: ["floor1-s1:eth9", "laptop-90-1-4:eth1"]
+    - endpoints: ["floor2-s1:eth2", "pc60-2-1:eth1"]
+    - endpoints: ["floor2-s1:eth3", "pc60-2-2:eth1"]
+    - endpoints: ["floor2-s1:eth4", "laptop60-2-1:eth1"]
+    - endpoints: ["floor2-s1:eth5", "laptop60-2-2:eth1"]
+    - endpoints: ["floor2-s1:eth6", "dns-srv:eth1"]
+    - endpoints: ["floor2-s1:eth7", "data-srv:eth1"]
+    - endpoints: ["floor3-s1:eth2", "pc50-3-1:eth1"]
+    - endpoints: ["floor3-s1:eth3", "pc50-3-2:eth1"]
+    - endpoints: ["floor3-s1:eth4", "pc50-3-3:eth1"]
+    - endpoints: ["floor3-s1:eth5", "pc50-3-4:eth1"]
+    - endpoints: ["floor3-s1:eth6", "laptop50-3-1:eth1"]
+    - endpoints: ["floor3-s1:eth7", "laptop50-3-2:eth1"]
+    - endpoints: ["floor4-s1:eth2", "laptop-80-hr:eth1"]
+    - endpoints: ["floor4-s1:eth3", "laptop-80-it:eth1"]
+    - endpoints: ["floor4-s1:eth4", "laptop-80-logistics:eth1"]
+    - endpoints: ["floor4-s1:eth5", "laptop-80-fico:eth1"]
+    - endpoints: ["floor4-s1:eth6", "laptop-80-eng:eth1"]
+# END OF FILE: dhcp-acl.yml

@@ -1,0 +1,164 @@
+# ======================================================================================================
+# Step 2: VLAN-aware L2 bridges, tagged trunks, untagged access ports, and L3 VLAN sub-interfaces
+#   - Bridge Fix: Floor switches use sh -c single-$loops (replaces broken eth$$i); floor2-s1 uses eth1..7
+#   - Port Map  : floor1 (40,90), floor2 (60,61), floor3 (50), floor4 (80), s-farm (75-78)
+# ======================================================================================================
+name: sme-network
+
+topology:
+  groups:
+    hq-edge:     { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    hq-core:     { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    hq-access:   { kind: linux, image: alpine:latest }
+    sf-security: { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    sf-edge:     { kind: frr,   image: quay.io/frrouting/frr:containerlab-10.7.1, daemons: [ospfd] }
+    sf-access:   { kind: linux, image: alpine:latest }
+    servers:     { kind: linux, image: alpine:latest }
+    clients:     { kind: linux, image: alpine:latest }
+
+  nodes:
+    hq-edge-r1: { group: hq-edge }
+    hq-edge-r2: { group: hq-edge }
+    sf-fw:      { group: sf-security }
+
+    l3-core-s1:
+      group: hq-core
+      exec:
+        - sh -c 'ip link add link eth5 name eth5.60 type vlan id 60 && ip link set eth5.60 up'
+        - sh -c 'ip link add link eth5 name eth5.61 type vlan id 61 && ip link set eth5.61 up'
+        - sh -c 'ip link add link eth6 name eth6.50 type vlan id 50 && ip link set eth6.50 up'
+
+    l3-core-s2:
+      group: hq-core
+      exec:
+        - sh -c 'ip link add link eth5 name eth5.40 type vlan id 40 && ip link set eth5.40 up'
+        - sh -c 'ip link add link eth5 name eth5.90 type vlan id 90 && ip link set eth5.90 up'
+        - sh -c 'ip link add link eth6 name eth6.80 type vlan id 80 && ip link set eth6.80 up'
+
+    s-farm-r1:
+      group: sf-edge
+      exec:
+        - sh -c 'for v in 75 76 77 78; do ip link add link eth2 name eth2.$v type vlan id $v && ip link set eth2.$v up; done'
+
+    floor1-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6 7 8 9; do ip link set eth$i master br0; done; bridge vlan add vid 40 dev eth1; bridge vlan add vid 90 dev eth1; for p in 2 3 4 5; do bridge vlan add vid 40 dev eth$p pvid untagged; done; for p in 6 7 8 9; do bridge vlan add vid 90 dev eth$p pvid untagged; done'
+
+    floor2-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6 7; do ip link set eth$i master br0; done; bridge vlan add vid 60 dev eth1; bridge vlan add vid 61 dev eth1; for p in 2 3 4 5; do bridge vlan add vid 60 dev eth$p pvid untagged; done; bridge vlan add vid 61 dev eth6 pvid untagged; bridge vlan add vid 61 dev eth7 pvid untagged'
+
+    floor3-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6 7; do ip link set eth$i master br0; done; bridge vlan add vid 50 dev eth1; for p in 2 3 4 5 6 7; do bridge vlan add vid 50 dev eth$p pvid untagged; done'
+
+    floor4-s1:
+      group: hq-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4 5 6; do ip link set eth$i master br0; done; bridge vlan add vid 80 dev eth1; for p in 2 3 4 5 6; do bridge vlan add vid 80 dev eth$p pvid untagged; done'
+
+    s-farm-s1:
+      group: sf-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3; do ip link set eth$i master br0; done; for v in 75 76 77 78; do bridge vlan add vid $v dev eth1; done; for v in 75 76 77; do bridge vlan add vid$v dev eth2; done; bridge vlan add vid 78 dev eth3'
+
+    s-farm-s2:
+      group: sf-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3 4; do ip link set eth$i master br0; done; for v in 75 76 77; do bridge vlan add vid$v dev eth1; done; bridge vlan add vid 75 dev eth2 pvid untagged; bridge vlan add vid 76 dev eth3 pvid untagged; bridge vlan add vid 77 dev eth4 pvid untagged'
+
+    s-farm-s3:
+      group: sf-access
+      exec:
+        - apk add --no-cache iproute2
+        - sh -c 'set -e; ip link add br0 type bridge vlan_filtering 1; ip link set br0 up; for i in 1 2 3; do ip link set eth$i master br0; done; bridge vlan add vid 78 dev eth1; bridge vlan add vid 78 dev eth2 pvid untagged; bridge vlan add vid 78 dev eth3 pvid untagged'
+
+    dns-srv:             { group: servers }
+    data-srv:            { group: servers }
+    hr-srv:              { group: servers }
+    fin-srv:             { group: servers }
+    acc-srv:             { group: servers }
+    eng-srv1:            { group: servers }
+    eng-srv2:            { group: servers }
+    pc40-1-1:            { group: clients }
+    pc40-1-2:            { group: clients }
+    pc40-1-3:            { group: clients }
+    pc40-1-4:            { group: clients }
+    laptop90-1-1:        { group: clients }
+    laptop-90-1-2:       { group: clients }
+    laptop-90-1-3:       { group: clients }
+    laptop-90-1-4:       { group: clients }
+    pc60-2-1:            { group: clients }
+    pc60-2-2:            { group: clients }
+    laptop60-2-1:        { group: clients }
+    laptop60-2-2:        { group: clients }
+    pc50-3-1:            { group: clients }
+    pc50-3-2:            { group: clients }
+    pc50-3-3:            { group: clients }
+    pc50-3-4:            { group: clients }
+    laptop50-3-1:        { group: clients }
+    laptop50-3-2:        { group: clients }
+    laptop-80-hr:        { group: clients }
+    laptop-80-it:        { group: clients }
+    laptop-80-logistics: { group: clients }
+    laptop-80-fico:      { group: clients }
+    laptop-80-eng:       { group: clients }
+
+  links:
+    - endpoints: ["l3-core-s1:eth1", "l3-core-s2:eth1"]
+    - endpoints: ["l3-core-s1:eth2", "l3-core-s2:eth2"]
+    - endpoints: ["l3-core-s1:eth3", "hq-edge-r1:eth1"]
+    - endpoints: ["l3-core-s1:eth4", "hq-edge-r2:eth1"]
+    - endpoints: ["l3-core-s2:eth3", "hq-edge-r1:eth2"]
+    - endpoints: ["l3-core-s2:eth4", "hq-edge-r2:eth2"]
+    - endpoints: ["hq-edge-r1:eth3", "hq-edge-r2:eth3"]
+    - endpoints: ["hq-edge-r1:eth4", "sf-fw:eth1"]
+    - endpoints: ["hq-edge-r2:eth4", "sf-fw:eth2"]
+    - endpoints: ["sf-fw:eth3", "s-farm-r1:eth1"]
+    - endpoints: ["s-farm-r1:eth2", "s-farm-s1:eth1"]
+    - endpoints: ["s-farm-s1:eth2", "s-farm-s2:eth1"]
+    - endpoints: ["s-farm-s1:eth3", "s-farm-s3:eth1"]
+    - endpoints: ["s-farm-s2:eth2", "hr-srv:eth1"]
+    - endpoints: ["s-farm-s2:eth3", "fin-srv:eth1"]
+    - endpoints: ["s-farm-s2:eth4", "acc-srv:eth1"]
+    - endpoints: ["s-farm-s3:eth2", "eng-srv1:eth1"]
+    - endpoints: ["s-farm-s3:eth3", "eng-srv2:eth1"]
+    - endpoints: ["l3-core-s2:eth5", "floor1-s1:eth1"]
+    - endpoints: ["l3-core-s1:eth5", "floor2-s1:eth1"]
+    - endpoints: ["l3-core-s1:eth6", "floor3-s1:eth1"]
+    - endpoints: ["l3-core-s2:eth6", "floor4-s1:eth1"]
+    - endpoints: ["floor1-s1:eth2", "pc40-1-1:eth1"]
+    - endpoints: ["floor1-s1:eth3", "pc40-1-2:eth1"]
+    - endpoints: ["floor1-s1:eth4", "pc40-1-3:eth1"]
+    - endpoints: ["floor1-s1:eth5", "pc40-1-4:eth1"]
+    - endpoints: ["floor1-s1:eth6", "laptop90-1-1:eth1"]
+    - endpoints: ["floor1-s1:eth7", "laptop-90-1-2:eth1"]
+    - endpoints: ["floor1-s1:eth8", "laptop-90-1-3:eth1"]
+    - endpoints: ["floor1-s1:eth9", "laptop-90-1-4:eth1"]
+    - endpoints: ["floor2-s1:eth2", "pc60-2-1:eth1"]
+    - endpoints: ["floor2-s1:eth3", "pc60-2-2:eth1"]
+    - endpoints: ["floor2-s1:eth4", "laptop60-2-1:eth1"]
+    - endpoints: ["floor2-s1:eth5", "laptop60-2-2:eth1"]
+    - endpoints: ["floor2-s1:eth6", "dns-srv:eth1"]
+    - endpoints: ["floor2-s1:eth7", "data-srv:eth1"]
+    - endpoints: ["floor3-s1:eth2", "pc50-3-1:eth1"]
+    - endpoints: ["floor3-s1:eth3", "pc50-3-2:eth1"]
+    - endpoints: ["floor3-s1:eth4", "pc50-3-3:eth1"]
+    - endpoints: ["floor3-s1:eth5", "pc50-3-4:eth1"]
+    - endpoints: ["floor3-s1:eth6", "laptop50-3-1:eth1"]
+    - endpoints: ["floor3-s1:eth7", "laptop50-3-2:eth1"]
+    - endpoints: ["floor4-s1:eth2", "laptop-80-hr:eth1"]
+    - endpoints: ["floor4-s1:eth3", "laptop-80-it:eth1"]
+    - endpoints: ["floor4-s1:eth4", "laptop-80-logistics:eth1"]
+    - endpoints: ["floor4-s1:eth5", "laptop-80-fico:eth1"]
+    - endpoints: ["floor4-s1:eth6", "laptop-80-eng:eth1"]
+# END OF FILE: vlan-setup.yml
